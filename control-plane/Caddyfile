@@ -1,0 +1,12 @@
+{$RELAY_DOMAIN} {
+	# Only the relay's public routes are exposed.
+	@public path /healthz /v1/intake/* /v1/reply
+	handle @public {
+		reverse_proxy relay:8080
+	}
+	respond 404
+}
+
+{$GLITCHTIP_DOMAIN} {
+	reverse_proxy glitchtip:8000
+}

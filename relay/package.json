@@ -1,0 +1,12 @@
+{
+  "name": "@agent-fleet/relay",
+  "version": "0.1.0",
+  "description": "Intake and reply relay for the agent fleet: chat, ticket and monitoring adapters with no runtime dependencies.",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test"
+  }
+}

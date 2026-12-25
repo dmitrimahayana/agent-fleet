@@ -1,0 +1,221 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dmitrimahayana/agent-fleet/schema/fleet.schema.json",
+  "title": "fleet.yaml",
+  "description": "Configuration for one client's agent fleet. Lives at the root of the client control repo.",
+  "type": "object",
+  "required": [
+    "client",
+    "repos",
+    "humans"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "client": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        }
+      }
+    },
+    "repos": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "description"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[\\w.-]+/[\\w.-]+$"
+          },
+          "description": {
+            "type": "string",
+            "description": "What lives here. Triage routes work with it."
+          },
+          "protected": {
+            "type": "boolean",
+            "default": false,
+            "description": "Always high risk; never auto-merged (deploy, infra, secrets)."
+          },
+          "gardener": {
+            "type": "boolean",
+            "default": false,
+            "description": "Run the weekly gardener on this repo."
+          }
+        }
+      }
+    },
+    "humans": {
+      "type": "object",
+      "required": [
+        "reviewers"
+      ],
+      "properties": {
+        "reviewers": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          },
+          "description": "GitHub logins who do the final verification."
+        }
+      }
+    },
+    "intake": {
+      "type": "object",
+      "properties": {
+        "ticket_system": {
+          "enum": [
+            "jira",
+            "github"
+          ]
+        },
+        "chats": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "slack",
+              "discord",
+              "telegram",
+              "email"
+            ]
+          }
+        },
+        "monitoring": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "glitchtip",
+              "grafana"
+            ]
+          }
+        }
+      }
+    },
+    "models": {
+      "type": "object",
+      "propertyNames": {
+        "enum": [
+          "triage",
+          "analyst",
+          "implementer",
+          "verifier",
+          "reviewer",
+          "rule-smith",
+          "gardener"
+        ]
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "provider": {
+            "enum": [
+              "claude",
+              "glm"
+            ]
+          },
+          "model": {
+            "type": "string",
+            "description": "e.g. opus, sonnet, glm-5.1. \"default\" lets the provider choose."
+          },
+          "max_turns": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 3
+        },
+        "max_rule_proposals": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 2
+        },
+        "auto_merge": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable auto-merge once the human approves (never for high risk). It still needs the human's approval."
+        },
+        "merge_method": {
+          "enum": [
+            "squash",
+            "merge",
+            "rebase"
+          ],
+          "default": "squash"
+        },
+        "corrections_to_rules": {
+          "type": "boolean",
+          "default": true,
+          "description": "A human's \"Request changes\" review on a fleet PR also files a rule proposal for the rule smith."
+        },
+        "concurrency": {
+          "type": "object",
+          "description": "Agent runs at once per login, fleet-wide. Extra runs wait, then park in the paused queue.",
+          "additionalProperties": false,
+          "properties": {
+            "claude": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 2
+            },
+            "glm": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 3
+            }
+          }
+        },
+        "slot_wait_minutes": {
+          "type": "number",
+          "minimum": 0,
+          "default": 5,
+          "description": "How long a run waits for a free slot before it parks itself."
+        },
+        "quota_backoff_minutes": {
+          "type": "number",
+          "minimum": 0,
+          "default": 60,
+          "description": "After a usage-limit hit, how long a parked run waits before it tries again."
+        },
+        "max_parks": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 48,
+          "description": "Usage-limit retries per run before a human is called."
+        }
+      }
+    },
+    "prompts": {
+      "type": "object",
+      "description": "Extra client-specific instructions appended to a role prompt.",
+      "additionalProperties": {
+        "type": "string"
+      }
+    }
+  }
+}

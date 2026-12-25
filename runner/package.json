@@ -1,0 +1,10 @@
+{
+  "name": "@agent-fleet/runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Builds role prompts, picks the model for each role and routes a role's result to the next step.",
+  "engines": { "node": ">=22" },
+  "bin": { "fleet-runner": "src/cli.js" },
+  "scripts": { "test": "node --test" }
+}

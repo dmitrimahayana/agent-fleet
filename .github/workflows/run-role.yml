@@ -1,0 +1,234 @@
+# Reusable workflow: runs one fleet role against one repository, then routes the result.
+# Called from a client control repo (made from agent-fleet-client-template), never from product repos.
+name: fleet run-role
+
+on:
+  workflow_call:
+    inputs:
+      role:
+        description: triage | analyst | implementer | verifier | reviewer | rule-smith | gardener
+        type: string
+        required: true
+      context:
+        description: JSON fleet context (from repository_dispatch client_payload.context)
+        type: string
+        default: '{}'
+      repo:
+        description: owner/name of the target repo. Empty = from context, else the control repo.
+        type: string
+        default: ''
+      issue:
+        description: Work issue number, to rebuild context by hand.
+        type: string
+        default: ''
+      pr:
+        description: Pull request number, for verifier/reviewer runs by hand.
+        type: string
+        default: ''
+      fleet_repo:
+        description: Where the engine lives. Keep in step with the `uses:` line that calls this workflow.
+        type: string
+        default: dmitrimahayana/agent-fleet
+      fleet_ref:
+        description: Engine version (tag). Keep in step with the `uses:` line.
+        type: string
+        default: main
+      runs_on:
+        description: Runner label, e.g. ubuntu-latest or self-hosted.
+        type: string
+        default: ubuntu-latest
+      timeout_minutes:
+        type: number
+        default: 60
+    secrets:
+      FLEET_APP_ID:
+        required: true
+      FLEET_APP_PRIVATE_KEY:
+        required: true
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+      GLM_API_KEY:
+        required: false
+      FLEET_RELAY_SECRET:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    name: ${{ inputs.role }}
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    env:
+      FLEET_CONTROL_REPO: ${{ github.repository }}
+      RELAY_URL: ${{ vars.RELAY_URL }}
+      ROLE: ${{ inputs.role }}
+    steps:
+      - name: Fleet app token (routing)
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.FLEET_APP_ID }}
+          private-key: ${{ secrets.FLEET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check out engine and control repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.fleet_repo }}
+          ref: ${{ inputs.fleet_ref }}
+          path: .fleet-engine
+          token: ${{ steps.app.outputs.token }}
+      - uses: actions/checkout@v4
+        with:
+          path: .fleet-control
+          token: ${{ steps.app.outputs.token }}
+      - name: Move them out of the workspace
+        run: |
+          mv .fleet-engine "$RUNNER_TEMP/fleet-engine"
+          mv .fleet-control "$RUNNER_TEMP/fleet-control"
+          echo "FLEET_ENGINE_DIR=$RUNNER_TEMP/fleet-engine" >> "$GITHUB_ENV"
+          echo "FLEET_RUNNER=node $RUNNER_TEMP/fleet-engine/runner/src/cli.js" >> "$GITHUB_ENV"
+
+      - name: Read fleet.yaml
+        run: |
+          command -v yq >/dev/null || { sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64 && sudo chmod +x /usr/local/bin/yq; }
+          yq -o=json "$RUNNER_TEMP/fleet-control/fleet.yaml" > "$RUNNER_TEMP/fleet.json"
+          $FLEET_RUNNER config --config "$RUNNER_TEMP/fleet.json"
+
+      - name: Build context
+        id: ctx
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          CTX: ${{ inputs.context }}
+          IN_REPO: ${{ inputs.repo }}
+          IN_ISSUE: ${{ inputs.issue }}
+          IN_PR: ${{ inputs.pr }}
+        run: |
+          [ -n "$CTX" ] || CTX='{}'
+          printf '%s' "$CTX" > "$RUNNER_TEMP/context.json"
+          args=(--context "$RUNNER_TEMP/context.json")
+          [ -n "$IN_REPO" ] && args+=(--repo "$IN_REPO")
+          [ -n "$IN_ISSUE" ] && args+=(--issue "$IN_ISSUE")
+          [ -n "$IN_PR" ] && args+=(--pr "$IN_PR")
+          $FLEET_RUNNER context "${args[@]}"
+          repo="$(jq -r '.repo // empty' "$RUNNER_TEMP/context.json")"
+          repo="${repo:-$FLEET_CONTROL_REPO}"
+          [ "${repo%%/*}" = "$GITHUB_REPOSITORY_OWNER" ] || { echo "::error::target $repo must be owned by $GITHUB_REPOSITORY_OWNER"; exit 1; }
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "repo_name=${repo#*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve model
+        id: model
+        run: $FLEET_RUNNER resolve --role "$ROLE" --config "$RUNNER_TEMP/fleet.json"
+
+      # Fleet-wide limit per login (policy.concurrency). The caller's run name must start
+      # with `fleet:<role>`. With no free slot in time, the run parks itself and stops.
+      - name: Wait for a free ${{ steps.model.outputs.provider }} slot
+        id: slot
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: $FLEET_RUNNER slot --role "$ROLE" --config "$RUNNER_TEMP/fleet.json" --context "$RUNNER_TEMP/context.json"
+
+      - name: Agent token (target and control repo only)
+        if: steps.slot.outputs.go == 'true'
+        id: agent
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.FLEET_APP_ID }}
+          private-key: ${{ secrets.FLEET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            ${{ steps.ctx.outputs.repo_name }}
+            ${{ github.event.repository.name }}
+
+      - name: Check out target repo
+        if: steps.slot.outputs.go == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.ctx.outputs.repo }}
+          token: ${{ steps.agent.outputs.token }}
+          fetch-depth: 0
+
+      - name: Prepare workspace, prompt and settings
+        if: steps.slot.outputs.go == 'true'
+        id: prep
+        env:
+          GH_TOKEN: ${{ steps.agent.outputs.token }}
+          APP_SLUG: ${{ steps.agent.outputs.app-slug }}
+        run: |
+          mkdir -p .fleet-out
+          printf '.fleet-out/\n' >> .git/info/exclude
+          $FLEET_RUNNER prompt --role "$ROLE" --config "$RUNNER_TEMP/fleet.json" --context "$RUNNER_TEMP/context.json" --out "$RUNNER_TEMP/prompt.md"
+          { echo 'text<<FLEET_PROMPT_EOF'; cat "$RUNNER_TEMP/prompt.md"; echo 'FLEET_PROMPT_EOF'; } >> "$GITHUB_OUTPUT"
+          sed "s#\$FLEET_ENGINE_DIR#$FLEET_ENGINE_DIR#g" "$FLEET_ENGINE_DIR/claude/settings.json" > "$RUNNER_TEMP/claude-settings.json"
+          bot_id="$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)"
+          echo "bot_id=$bot_id" >> "$GITHUB_OUTPUT"
+          echo "bot_name=${APP_SLUG}[bot]" >> "$GITHUB_OUTPUT"
+
+      - name: Run ${{ inputs.role }} (Claude subscription)
+        id: claude
+        if: steps.prep.outcome == 'success' && steps.model.outputs.provider == 'claude'
+        continue-on-error: true
+        uses: anthropics/claude-code-action@v1
+        env:
+          GH_TOKEN: ${{ steps.agent.outputs.token }}
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ steps.agent.outputs.token }}
+          prompt: ${{ steps.prep.outputs.text }}
+          settings: ${{ runner.temp }}/claude-settings.json
+          claude_args: ${{ steps.model.outputs.claude_args }}
+          bot_id: ${{ steps.prep.outputs.bot_id }}
+          bot_name: ${{ steps.prep.outputs.bot_name }}
+
+      # GLM Coding Plan through Z.ai's Anthropic-compatible endpoint. Claude Code is an
+      # officially supported Coding Plan tool. VERIFY IN SANDBOX: the action expects
+      # anthropic_api_key; Z.ai documents ANTHROPIC_AUTH_TOKEN, so both are set.
+      - name: Run ${{ inputs.role }} (GLM Coding Plan)
+        id: glm
+        if: steps.prep.outcome == 'success' && steps.model.outputs.provider == 'glm'
+        continue-on-error: true
+        uses: anthropics/claude-code-action@v1
+        env:
+          GH_TOKEN: ${{ steps.agent.outputs.token }}
+          ANTHROPIC_BASE_URL: https://api.z.ai/api/anthropic
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.GLM_API_KEY }}
+          API_TIMEOUT_MS: '3000000'
+        with:
+          anthropic_api_key: ${{ secrets.GLM_API_KEY }}
+          github_token: ${{ steps.agent.outputs.token }}
+          prompt: ${{ steps.prep.outputs.text }}
+          settings: ${{ runner.temp }}/claude-settings.json
+          claude_args: ${{ steps.model.outputs.claude_args }}
+          bot_id: ${{ steps.prep.outputs.bot_id }}
+          bot_name: ${{ steps.prep.outputs.bot_name }}
+
+      # With no result file, the execution file tells a usage-limit stop (park and resume
+      # later) apart from a real failure (escalate to a human).
+      - name: Route result
+        if: always() && steps.prep.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          FLEET_RELAY_SECRET: ${{ secrets.FLEET_RELAY_SECRET }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file || steps.glm.outputs.execution_file }}
+        run: |
+          $FLEET_RUNNER route --role "$ROLE" --config "$RUNNER_TEMP/fleet.json" \
+            --context "$RUNNER_TEMP/context.json" --result .fleet-out/result.json \
+            --execution-file "$EXECUTION_FILE"
+
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fleet-${{ inputs.role }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .fleet-out/
+            ${{ runner.temp }}/context.json
+          if-no-files-found: ignore
+          retention-days: 14

@@ -1,0 +1,95 @@
+# Fleet control plane for one VM (not the production VM).
+#   relay      intake webhooks and agent replies
+#   glitchtip  free, Sentry-compatible error tracking and uptime checks (opt-in profile "monitoring")
+#   caddy      HTTPS for both, with automatic certificates
+#   runner     self-hosted GitHub Actions runner for preview stacks (opt-in profile "runner")
+#
+#   cp .env.example .env && edit
+#   docker compose up -d                                   # relay + caddy
+#   docker compose --profile monitoring up -d              # + GlitchTip
+#   docker compose --profile monitoring --profile runner up -d
+name: agent-fleet
+
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN}
+      GLITCHTIP_DOMAIN: ${GLITCHTIP_DOMAIN:-glitchtip.invalid}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on: [relay]
+
+  relay:
+    build: ../relay
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      FLEET_PORT: 8080
+      FLEET_DATA_DIR: /data
+    volumes:
+      - relay-data:/data
+    expose: ["8080"]
+
+  glitchtip:
+    profiles: [monitoring]
+    image: glitchtip/glitchtip:v7.0.3
+    restart: unless-stopped
+    command: ./bin/run-all-in-one.sh
+    depends_on: [postgres, valkey]
+    environment:
+      DATABASE_URL: postgres://glitchtip:${GLITCHTIP_DB_PASSWORD}@postgres:5432/glitchtip
+      VALKEY_URL: redis://valkey:6379
+      SECRET_KEY: ${GLITCHTIP_SECRET_KEY}
+      GLITCHTIP_DOMAIN: https://${GLITCHTIP_DOMAIN}
+      DEFAULT_FROM_EMAIL: ${GLITCHTIP_FROM_EMAIL:-glitchtip@localhost}
+      EMAIL_URL: ${GLITCHTIP_EMAIL_URL:-consolemail://}
+      ENABLE_USER_REGISTRATION: "false"
+      ENABLE_ORGANIZATION_CREATION: "false"
+      GLITCHTIP_MAX_EVENT_LIFE_DAYS: 30
+    volumes:
+      - glitchtip-uploads:/code/uploads
+    expose: ["8000"]
+
+  postgres:
+    profiles: [monitoring]
+    image: postgres:18
+    restart: unless-stopped
+    command: ["postgres", "-c", "max_locks_per_transaction=512"]
+    environment:
+      POSTGRES_USER: glitchtip
+      POSTGRES_PASSWORD: ${GLITCHTIP_DB_PASSWORD}
+      POSTGRES_DB: glitchtip
+    volumes:
+      - pg-data:/var/lib/postgresql
+
+  valkey:
+    profiles: [monitoring]
+    image: valkey/valkey:9
+    restart: unless-stopped
+
+  # Gives jobs Docker for preview stacks. Docker socket access is root on this VM, so keep
+  # this VM separate from production and never put production secrets on it.
+  runner:
+    profiles: [runner]
+    image: myoung34/github-runner:latest
+    restart: unless-stopped
+    environment:
+      RUNNER_SCOPE: org
+      ORG_NAME: ${RUNNER_ORG}
+      ACCESS_TOKEN: ${RUNNER_ACCESS_TOKEN}
+      RUNNER_NAME_PREFIX: fleet
+      LABELS: self-hosted,fleet
+      EPHEMERAL: "true"
+      DISABLE_AUTO_UPDATE: "false"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+volumes:
+  caddy-data:
+  relay-data:
+  glitchtip-uploads:
+  pg-data:
